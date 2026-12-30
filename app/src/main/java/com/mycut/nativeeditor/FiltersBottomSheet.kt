@@ -28,6 +28,8 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Star
+import androidx.compose.material.icons.rounded.StarBorder
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -37,11 +39,11 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.ScrollableTabRow
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Tab
-import androidx.compose.material3.TabRow
 import androidx.compose.material3.TabRowDefaults
 import androidx.compose.material3.TabRowDefaults.tabIndicatorOffset
 import androidx.compose.material3.Text
@@ -66,6 +68,7 @@ private val SheetBg = Color(0xFF13131A)
 private val SheetCard = Color(0xFF1B1B24)
 private val SheetBorder = Color(0xFF282836)
 private val SheetAccent = Color(0xFF00E0B8)
+private val SheetGold = Color(0xFFFBBF24)
 private val SheetDanger = Color(0xFFFF5C6C)
 private val SheetTextPrimary = Color(0xFFF5F6FA)
 private val SheetTextSecondary = Color(0xFF9498A6)
@@ -78,6 +81,7 @@ fun FiltersBottomSheet(
     isLoadingCatalog: Boolean,
     catalogError: String?,
     downloadedLuts: List<DownloadedLut>,
+    favoriteKeys: Set<String>,
     downloadProgressMap: Map<String, Float>,
     onDismiss: () -> Unit,
     onRetryCatalog: () -> Unit,
@@ -85,11 +89,12 @@ fun FiltersBottomSheet(
     onApplyCubeLut: (DownloadedLut) -> Unit,
     onDownloadLut: (StoreLutItem) -> Unit,
     onDeleteDownloadedLut: (String) -> Unit,
+    onToggleFavorite: (String) -> Unit,
     onIntensityChanged: (Float) -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var selectedTab by remember { mutableIntStateOf(0) }
-    val tabs = listOf("Basic", "Store", "Downloaded")
+    val tabs = listOf("Basic", "Store", "Downloaded", "Favorites")
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -102,7 +107,6 @@ fun FiltersBottomSheet(
                 .fillMaxWidth()
                 .padding(bottom = 18.dp)
         ) {
-            // Header
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -142,7 +146,6 @@ fun FiltersBottomSheet(
                 }
             }
 
-            // Intensity Slider (0% - 100%)
             if (clip.filter.isActive) {
                 Column(
                     modifier = Modifier
@@ -179,9 +182,9 @@ fun FiltersBottomSheet(
                 }
             }
 
-            // Tabs: Basic | Store | Downloaded
-            TabRow(
+            ScrollableTabRow(
                 selectedTabIndex = selectedTab,
+                edgePadding = 12.dp,
                 containerColor = SheetBg,
                 contentColor = SheetAccent,
                 indicator = { positions ->
@@ -192,7 +195,11 @@ fun FiltersBottomSheet(
                 }
             ) {
                 tabs.forEachIndexed { idx, title ->
-                    val label = if (idx == 2) "$title (${downloadedLuts.size})" else title
+                    val label = when (idx) {
+                        2 -> "$title (${downloadedLuts.size})"
+                        3 -> "$title (${favoriteKeys.size})"
+                        else -> title
+                    }
                     Tab(
                         selected = selectedTab == idx,
                         onClick = { selectedTab = idx },
@@ -218,25 +225,41 @@ fun FiltersBottomSheet(
                 when (selectedTab) {
                     0 -> BasicFiltersTab(
                         activeFilter = clip.filter,
-                        onSelectPreset = onSelectBasicPreset
+                        favoriteKeys = favoriteKeys,
+                        onSelectPreset = onSelectBasicPreset,
+                        onToggleFavorite = onToggleFavorite
                     )
                     1 -> StoreLutsTab(
                         catalog = storeCatalog,
                         isLoading = isLoadingCatalog,
                         error = catalogError,
                         downloadedLuts = downloadedLuts,
+                        favoriteKeys = favoriteKeys,
                         downloadProgressMap = downloadProgressMap,
                         activeFilter = clip.filter,
                         onRetry = onRetryCatalog,
                         onDownload = onDownloadLut,
-                        onApplyDownloaded = onApplyCubeLut
+                        onApplyDownloaded = onApplyCubeLut,
+                        onToggleFavorite = onToggleFavorite
                     )
                     2 -> DownloadedLutsTab(
                         downloadedLuts = downloadedLuts,
+                        favoriteKeys = favoriteKeys,
                         activeFilter = clip.filter,
                         onApply = onApplyCubeLut,
                         onClearFilter = { onSelectBasicPreset(BasicFilterPreset.NONE) },
-                        onDelete = onDeleteDownloadedLut
+                        onDelete = onDeleteDownloadedLut,
+                        onToggleFavorite = onToggleFavorite
+                    )
+                    3 -> FavoritesTab(
+                        favoriteKeys = favoriteKeys,
+                        downloadedLuts = downloadedLuts,
+                        storeCatalog = storeCatalog,
+                        activeFilter = clip.filter,
+                        onSelectBasicPreset = onSelectBasicPreset,
+                        onApplyCubeLut = onApplyCubeLut,
+                        onDownloadLut = onDownloadLut,
+                        onToggleFavorite = onToggleFavorite
                     )
                 }
             }
@@ -247,7 +270,9 @@ fun FiltersBottomSheet(
 @Composable
 private fun BasicFiltersTab(
     activeFilter: ClipFilter,
-    onSelectPreset: (BasicFilterPreset) -> Unit
+    favoriteKeys: Set<String>,
+    onSelectPreset: (BasicFilterPreset) -> Unit,
+    onToggleFavorite: (String) -> Unit
 ) {
     LazyVerticalGrid(
         columns = GridCells.Fixed(4),
@@ -256,6 +281,8 @@ private fun BasicFiltersTab(
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
         items(BasicFilterPreset.entries) { preset ->
+            val key = "basic:${preset.name}"
+            val isFav = key in favoriteKeys
             val isSelected = when {
                 preset == BasicFilterPreset.NONE -> activeFilter is ClipFilter.None ||
                     (activeFilter is ClipFilter.Basic && activeFilter.preset == BasicFilterPreset.NONE)
@@ -274,35 +301,51 @@ private fun BasicFiltersTab(
                     .clip(RoundedCornerShape(10.dp))
                     .clickable { onSelectPreset(preset) }
             ) {
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    modifier = Modifier.padding(vertical = 10.dp, horizontal = 4.dp)
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(30.dp)
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(swatchColor),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        if (preset == BasicFilterPreset.NONE) {
-                            Icon(
-                                imageVector = Icons.Rounded.Close,
-                                contentDescription = null,
-                                tint = SheetTextSecondary,
-                                modifier = Modifier.size(16.dp)
-                            )
-                        }
+                Box(modifier = Modifier.fillMaxWidth()) {
+                    if (preset != BasicFilterPreset.NONE) {
+                        Icon(
+                            imageVector = if (isFav) Icons.Rounded.Star else Icons.Rounded.StarBorder,
+                            contentDescription = "Favorite",
+                            tint = if (isFav) SheetGold else SheetTextSecondary.copy(alpha = 0.6f),
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .padding(4.dp)
+                                .size(14.dp)
+                                .clickable { onToggleFavorite(key) }
+                        )
                     }
-                    Spacer(modifier = Modifier.height(6.dp))
-                    Text(
-                        text = preset.label,
-                        fontSize = 11.sp,
-                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
-                        color = if (isSelected) SheetAccent else SheetTextPrimary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 10.dp, horizontal = 4.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(30.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(swatchColor),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            if (preset == BasicFilterPreset.NONE) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Close,
+                                    contentDescription = null,
+                                    tint = SheetTextSecondary,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                        }
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                            text = preset.label,
+                            fontSize = 11.sp,
+                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                            color = if (isSelected) SheetAccent else SheetTextPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 }
             }
         }
@@ -315,11 +358,13 @@ private fun StoreLutsTab(
     isLoading: Boolean,
     error: String?,
     downloadedLuts: List<DownloadedLut>,
+    favoriteKeys: Set<String>,
     downloadProgressMap: Map<String, Float>,
     activeFilter: ClipFilter,
     onRetry: () -> Unit,
     onDownload: (StoreLutItem) -> Unit,
-    onApplyDownloaded: (DownloadedLut) -> Unit
+    onApplyDownloaded: (DownloadedLut) -> Unit,
+    onToggleFavorite: (String) -> Unit
 ) {
     val downloadedById = remember(downloadedLuts) { downloadedLuts.associateBy { it.id } }
 
@@ -377,6 +422,8 @@ private fun StoreLutsTab(
                     val cached = downloadedById[item.id]
                     val progress = downloadProgressMap[item.id]
                     val isApplied = activeFilter is ClipFilter.CubeLut && activeFilter.id == item.id
+                    val favKey = "lut:${item.id}"
+                    val isFav = favKey in favoriteKeys
 
                     Surface(
                         color = SheetCard,
@@ -422,7 +469,13 @@ private fun StoreLutsTab(
                                     }
                                 }
 
-                                Spacer(modifier = Modifier.width(10.dp))
+                                IconButton(onClick = { onToggleFavorite(favKey) }) {
+                                    Icon(
+                                        imageVector = if (isFav) Icons.Rounded.Star else Icons.Rounded.StarBorder,
+                                        contentDescription = "Toggle Favorite",
+                                        tint = if (isFav) SheetGold else SheetTextSecondary
+                                    )
+                                }
 
                                 when {
                                     progress != null -> {
@@ -501,10 +554,12 @@ private fun StoreLutsTab(
 @Composable
 private fun DownloadedLutsTab(
     downloadedLuts: List<DownloadedLut>,
+    favoriteKeys: Set<String>,
     activeFilter: ClipFilter,
     onApply: (DownloadedLut) -> Unit,
     onClearFilter: () -> Unit,
-    onDelete: (String) -> Unit
+    onDelete: (String) -> Unit,
+    onToggleFavorite: (String) -> Unit
 ) {
     if (downloadedLuts.isEmpty()) {
         Box(
@@ -529,6 +584,9 @@ private fun DownloadedLutsTab(
     ) {
         items(downloadedLuts, key = { it.id }) { lut ->
             val isApplied = activeFilter is ClipFilter.CubeLut && activeFilter.id == lut.id
+            val favKey = "lut:${lut.id}"
+            val isFav = favKey in favoriteKeys
+
             Surface(
                 color = SheetCard,
                 shape = RoundedCornerShape(12.dp),
@@ -556,6 +614,13 @@ private fun DownloadedLutsTab(
                     }
 
                     Row(verticalAlignment = Alignment.CenterVertically) {
+                        IconButton(onClick = { onToggleFavorite(favKey) }) {
+                            Icon(
+                                imageVector = if (isFav) Icons.Rounded.Star else Icons.Rounded.StarBorder,
+                                contentDescription = "Favorite",
+                                tint = if (isFav) SheetGold else SheetTextSecondary
+                            )
+                        }
                         Button(
                             onClick = { if (isApplied) onClearFilter() else onApply(lut) },
                             colors = ButtonDefaults.buttonColors(
@@ -575,6 +640,132 @@ private fun DownloadedLutsTab(
                             )
                         }
                     }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun FavoritesTab(
+    favoriteKeys: Set<String>,
+    downloadedLuts: List<DownloadedLut>,
+    storeCatalog: List<StoreLutItem>,
+    activeFilter: ClipFilter,
+    onSelectBasicPreset: (BasicFilterPreset) -> Unit,
+    onApplyCubeLut: (DownloadedLut) -> Unit,
+    onDownloadLut: (StoreLutItem) -> Unit,
+    onToggleFavorite: (String) -> Unit
+) {
+    if (favoriteKeys.isEmpty()) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(220.dp)
+                .padding(20.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                text = "Tap the star icon on any Basic filter or Store/Downloaded LUT to save favorites here.",
+                fontSize = 12.sp,
+                color = SheetTextSecondary
+            )
+        }
+        return
+    }
+
+    val downloadedById = remember(downloadedLuts) { downloadedLuts.associateBy { it.id } }
+    val storeById = remember(storeCatalog) { storeCatalog.associateBy { it.id } }
+
+    LazyColumn(
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        items(favoriteKeys.toList(), key = { it }) { key ->
+            when {
+                key.startsWith("basic:") -> {
+                    val preset = BasicFilterPreset.entries.firstOrNull { "basic:${it.name}" == key }
+                    if (preset != null) {
+                        val isApplied = activeFilter is ClipFilter.Basic && activeFilter.preset == preset
+                        FavoriteRowCard(
+                            title = preset.label,
+                            subtitle = "Built-in Preset",
+                            isApplied = isApplied,
+                            actionLabel = if (isApplied) "Active" else "Apply",
+                            onAction = { onSelectBasicPreset(preset) },
+                            onUnstar = { onToggleFavorite(key) }
+                        )
+                    }
+                }
+                key.startsWith("lut:") -> {
+                    val id = key.removePrefix("lut:")
+                    val cached = downloadedById[id]
+                    val storeItem = storeById[id]
+                    val isApplied = activeFilter is ClipFilter.CubeLut && activeFilter.id == id
+                    if (cached != null) {
+                        FavoriteRowCard(
+                            title = cached.name,
+                            subtitle = "${cached.category} • Offline 3D LUT",
+                            isApplied = isApplied,
+                            actionLabel = if (isApplied) "Active" else "Apply",
+                            onAction = { onApplyCubeLut(cached) },
+                            onUnstar = { onToggleFavorite(key) }
+                        )
+                    } else if (storeItem != null) {
+                        FavoriteRowCard(
+                            title = storeItem.name,
+                            subtitle = "${storeItem.category} • Store LUT",
+                            isApplied = false,
+                            actionLabel = "Get",
+                            onAction = { onDownloadLut(storeItem) },
+                            onUnstar = { onToggleFavorite(key) }
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun FavoriteRowCard(
+    title: String,
+    subtitle: String,
+    isApplied: Boolean,
+    actionLabel: String,
+    onAction: () -> Unit,
+    onUnstar: () -> Unit
+) {
+    Surface(
+        color = SheetCard,
+        shape = RoundedCornerShape(12.dp),
+        border = BorderStroke(1.dp, if (isApplied) SheetAccent else SheetBorder)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(title, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = SheetTextPrimary)
+                Text(subtitle, fontSize = 11.sp, color = SheetTextSecondary)
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                IconButton(onClick = onUnstar) {
+                    Icon(Icons.Rounded.Star, contentDescription = "Unstar", tint = SheetGold)
+                }
+                Button(
+                    onClick = onAction,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (isApplied) SheetAccent else SheetBorder,
+                        contentColor = if (isApplied) Color(0xFF041411) else SheetTextPrimary
+                    ),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                    shape = RoundedCornerShape(8.dp)
+                ) {
+                    Text(actionLabel, fontSize = 12.sp)
                 }
             }
         }

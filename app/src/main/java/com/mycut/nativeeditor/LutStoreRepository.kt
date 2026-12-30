@@ -46,6 +46,9 @@ class LutStoreRepository(private val context: Context) {
     private val manifestFile: File
         get() = File(lutDir, "downloaded_luts.json")
 
+    private val favoritesFile: File
+        get() = File(lutDir, "favorite_filters.json")
+
     suspend fun fetchCatalog(): Result<List<StoreLutItem>> = withContext(Dispatchers.IO) {
         runCatching {
             val conn = (URL(CATALOG_URL).openConnection() as HttpURLConnection).apply {
@@ -181,6 +184,25 @@ class LutStoreRepository(private val context: Context) {
         val remaining = current.filterNot { it.id == id }
         saveManifest(remaining)
         return remaining
+    }
+
+    fun loadFavoriteKeys(): Set<String> {
+        if (!favoritesFile.exists()) return emptySet()
+        return runCatching {
+            val arr = JSONArray(favoritesFile.readText())
+            buildSet {
+                for (i in 0 until arr.length()) add(arr.getString(i))
+            }
+        }.getOrElse { emptySet() }
+    }
+
+    fun toggleFavoriteKey(key: String): Set<String> {
+        val current = loadFavoriteKeys().toMutableSet()
+        if (!current.add(key)) current.remove(key)
+        val arr = JSONArray()
+        current.forEach { arr.put(it) }
+        favoritesFile.writeText(arr.toString(), Charsets.UTF_8)
+        return current
     }
 
     private fun saveManifest(items: List<DownloadedLut>) {

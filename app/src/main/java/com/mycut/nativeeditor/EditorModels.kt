@@ -14,6 +14,14 @@ enum class BasicFilterPreset(val label: String, val shaderMode: Int) {
     DRAMA("Drama", 7)
 }
 
+enum class AspectRatioPreset(val label: String, val ratio: Float?) {
+    ORIGINAL("Original", null),
+    PORTRAIT_9_16("9:16", 9f / 16f),
+    LANDSCAPE_16_9("16:9", 16f / 9f),
+    SQUARE_1_1("1:1", 1f),
+    SOCIAL_4_5("4:5", 4f / 5f)
+}
+
 sealed interface ClipFilter {
     data object None : ClipFilter
     data class Basic(val preset: BasicFilterPreset) : ClipFilter
@@ -32,11 +40,51 @@ sealed interface ClipFilter {
             is Basic -> preset != BasicFilterPreset.NONE
             is CubeLut -> localPath.isNotBlank()
         }
+
+    val stableKey: String
+        get() = when (this) {
+            None -> "none"
+            is Basic -> "basic:${preset.name}"
+            is CubeLut -> "lut:$id"
+        }
 }
 
-data class ActiveFilterSpec(
+/**
+ * 7 Customize color & detail adjustments in range -100f..100f (0f = neutral).
+ */
+data class ColorAdjustments(
+    val brightness: Float = 0f,
+    val contrast: Float = 0f,
+    val saturation: Float = 0f,
+    val brilliance: Float = 0f,
+    val sharpen: Float = 0f,
+    val clarity: Float = 0f,
+    val hue: Float = 0f
+) {
+    val isDefault: Boolean
+        get() = brightness == 0f &&
+            contrast == 0f &&
+            saturation == 0f &&
+            brilliance == 0f &&
+            sharpen == 0f &&
+            clarity == 0f &&
+            hue == 0f
+}
+
+data class CropConfig(
+    val zoom: Float = 1.0f,   // 1.0f .. 2.5f
+    val panX: Float = 0.0f,   // -0.5f .. 0.5f
+    val panY: Float = 0.0f    // -0.5f .. 0.5f
+) {
+    val isDefault: Boolean
+        get() = zoom <= 1.01f && kotlin.math.abs(panX) < 0.005f && kotlin.math.abs(panY) < 0.005f
+}
+
+data class ActiveGradeSpec(
     val filter: ClipFilter = ClipFilter.None,
-    val intensity: Float = 1.0f
+    val filterIntensity: Float = 1.0f,
+    val adjustments: ColorAdjustments = ColorAdjustments(),
+    val crop: CropConfig = CropConfig()
 )
 
 data class VideoClip(
@@ -50,7 +98,9 @@ data class VideoClip(
     val width: Int = 1080,
     val height: Int = 1920,
     val filter: ClipFilter = ClipFilter.None,
-    val filterIntensity: Float = 1.0f
+    val filterIntensity: Float = 1.0f,
+    val adjustments: ColorAdjustments = ColorAdjustments(),
+    val crop: CropConfig = CropConfig()
 ) {
     val safeSpeed: Float
         get() = speed.coerceIn(0.25f, 4.0f)
@@ -61,9 +111,52 @@ data class VideoClip(
     val timelineDurationMs: Long
         get() = (trimmedSourceDurationMs / safeSpeed).toLong().coerceAtLeast(100L)
 
-    val activeFilterSpec: ActiveFilterSpec
-        get() = ActiveFilterSpec(filter, filterIntensity.coerceIn(0f, 1f))
+    val activeGradeSpec: ActiveGradeSpec
+        get() = ActiveGradeSpec(
+            filter = filter,
+            filterIntensity = filterIntensity.coerceIn(0f, 1f),
+            adjustments = adjustments,
+            crop = crop
+        )
 }
+
+data class AudioTrackClip(
+    val id: String = UUID.randomUUID().toString(),
+    val uri: Uri,
+    val name: String,
+    val durationMs: Long,
+    val startTimelineMs: Long = 0L,
+    val volume: Float = 1.0f
+)
+
+data class TextTrackClip(
+    val id: String = UUID.randomUUID().toString(),
+    val text: String,
+    val startMs: Long,
+    val endMs: Long,
+    val colorArgb: Int = 0xFFFFFFFF.toInt(),
+    val fontSizeSp: Float = 24f,
+    val yFraction: Float = 0.5f
+)
+
+data class OverlayTrackClip(
+    val id: String = UUID.randomUUID().toString(),
+    val uri: Uri,
+    val name: String,
+    val isVideo: Boolean,
+    val startMs: Long,
+    val endMs: Long,
+    val scale: Float = 0.35f,
+    val xFraction: Float = 0.72f,
+    val yFraction: Float = 0.22f
+)
+
+data class CaptionTrackClip(
+    val id: String = UUID.randomUUID().toString(),
+    val text: String,
+    val startMs: Long,
+    val endMs: Long
+)
 
 enum class EditorToolPanel {
     NONE,

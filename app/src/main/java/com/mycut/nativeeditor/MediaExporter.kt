@@ -1,6 +1,7 @@
 package com.mycut.nativeeditor
 
 import android.content.Context
+import android.graphics.Bitmap
 import android.os.Environment
 import androidx.annotation.OptIn
 import androidx.media3.common.C
@@ -10,6 +11,7 @@ import androidx.media3.common.MimeTypes
 import androidx.media3.common.audio.AudioProcessor
 import androidx.media3.common.audio.SpeedProvider
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.effect.OverlayEffect
 import androidx.media3.effect.Presentation
 import androidx.media3.transformer.Composition
 import androidx.media3.transformer.EditedMediaItem
@@ -28,6 +30,12 @@ object MediaExporter {
     fun exportSequence(
         context: Context,
         clips: List<VideoClip>,
+        aspectRatio: AspectRatioPreset,
+        audioClips: List<AudioTrackClip>,
+        textClips: List<TextTrackClip>,
+        captionClips: List<CaptionTrackClip>,
+        overlayClips: List<OverlayTrackClip>,
+        overlayBitmaps: Map<String, Bitmap>,
         onCompleted: (File) -> Unit,
         onError: (String) -> Unit
     ): Transformer {
@@ -37,9 +45,19 @@ object MediaExporter {
         ).apply { mkdirs() }
         val outputFile = File(exportDir, "MyCutNative_${System.currentTimeMillis()}.mp4")
 
-        val (targetWidth, targetHeight) = computeTargetResolution(clips.first())
+        val (targetWidth, targetHeight) = computeTargetResolution(clips.first(), aspectRatio)
+        val hasAnyOverlays = textClips.isNotEmpty() || captionClips.isNotEmpty() || overlayClips.isNotEmpty()
+        val layoutMode = if (aspectRatio == AspectRatioPreset.ORIGINAL) {
+            Presentation.LAYOUT_SCALE_TO_FIT
+        } else {
+            Presentation.LAYOUT_SCALE_TO_FIT_WITH_CROP
+        }
 
+        var cursorTimelineMs = 0L
         val editedItems = clips.map { clip ->
+            val clipStartGlobalMs = cursorTimelineMs
+            cursorTimelineMs += clip.timelineDurationMs
+
             val safeStart = clip.trimStartMs.coerceAtLeast(0L)
             val safeEnd = clip.trimEndMs.coerceAtLeast(safeStart + 100L)
 
@@ -67,24 +85,61 @@ object MediaExporter {
                 videoEffects += speedPair.second
             }
 
-            if (clip.filter.isActive && clip.filterIntensity > 0.005f) {
-                val frozenFilter = clip.activeFilterSpec
-                videoEffects += FilterGlEffect(filterProvider = { frozenFilter })
+            val grade = clip.activeGradeSpec
+            if (grade.filter.isActive || !grade.adjustments.isDefault || !grade.crop.isDefault) {
+                videoEffects += VideoGradeGlEffect(gradeProvider = { grade })
             }
 
             videoEffects += Presentation.createForWidthAndHeight(
                 targetWidth,
                 targetHeight,
-                Presentation.LAYOUT_SCALE_TO_FIT
+                layoutMode
             )
+
+            if (hasAnyOverlays) {
+                videoEffects += OverlayEffect(
+                    listOf(
+                        TimelineBitmapOverlay(
+                            width = targetWidth,
+                            height = targetHeight,
+                            clipStartGlobalMs = clipStartGlobalMs,
+                            textClips = textClips,
+                            captionClips = captionClips,
+                            overlayClips = overlayClips,
+                            overlayBitmaps = overlayBitmaps
+                        )
+                    )
+                )
+            }
 
             EditedMediaItem.Builder(mediaItem)
                 .setEffects(Effects(audioProcessors, videoEffects))
                 .build()
         }
 
-        val sequence = EditedMediaItemSequence(editedItems)
-        val composition = Composition.Builder(listOf(sequence)).build()
+        val sequences = mutableListOf(EditedMediaItemSequence(editedItems))
+
+        if (audioClips.isNotEmpty()) {
+            val totalMs = cursorTimelineMs.coerceAtLeast(500L)
+            val audioEditedItems = audioClips.map { audio ->
+                val clipEnd = audio.durationMs.coerceAtMost(totalMs).coerceAtLeast(200L)
+                val audioItem = MediaItem.Builder()
+                    .setUri(audio.uri)
+                    .setClippingConfiguration(
+                        MediaItem.ClippingConfiguration.Builder()
+                            .setStartPositionMs(0L)
+                            .setEndPositionMs(clipEnd)
+                            .build()
+                    )
+                    .build()
+                EditedMediaItem.Builder(audioItem)
+                    .setRemoveVideo(true)
+                    .build()
+            }
+            sequences += EditedMediaItemSequence(audioEditedItems)
+        }
+
+        val composition = Composition.Builder(sequences).build()
 
         val transformer = Transformer.Builder(context)
             .setVideoMimeType(MimeTypes.VIDEO_H264)
@@ -109,13 +164,17 @@ object MediaExporter {
         return transformer
     }
 
-    private fun computeTargetResolution(firstClip: VideoClip): Pair<Int, Int> {
-        val w = firstClip.width.coerceAtLeast(2).toFloat()
-        val h = firstClip.height.coerceAtLeast(2).toFloat()
-        val maxSide = 1280f
-        val scale = if (maxOf(w, h) > maxSide) maxSide / maxOf(w, h) else 1f
-        val evenW = ((w * scale) / 2f).roundToInt().coerceAtLeast(1) * 2
-        val evenH = ((h * scale) / 2f).roundToInt().coerceAtLeast(1) * 2
+    private fun computeTargetResolution(
+        firstClip: VideoClip,
+        aspectRatio: AspectRatioPreset
+    ): Pair<Int, Int> {
+        val ratio = aspectRatio.ratio
+            ?: (firstClip.width.coerceAtLeast(2).toFloat() / firstClip.height.coerceAtLeast(2).toFloat())
+        val shortSide = 720f
+        val rawW = if (ratio >= 1f) shortSide * ratio else shortSide
+        val rawH = if (ratio >= 1f) shortSide else shortSide / ratio
+        val evenW = (rawW / 2f).roundToInt().coerceAtLeast(1) * 2
+        val evenH = (rawH / 2f).roundToInt().coerceAtLeast(1) * 2
         return evenW to evenH
     }
 }
