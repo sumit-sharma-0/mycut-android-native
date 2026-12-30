@@ -3,6 +3,42 @@ package com.mycut.nativeeditor
 import android.net.Uri
 import java.util.UUID
 
+enum class BasicFilterPreset(val label: String, val shaderMode: Int) {
+    NONE("None", 0),
+    NORMAL("Normal", 1),
+    VIVID("Vivid", 2),
+    WARM("Warm", 3),
+    COOL("Cool", 4),
+    BW("B&W", 5),
+    VINTAGE("Vintage", 6),
+    DRAMA("Drama", 7)
+}
+
+sealed interface ClipFilter {
+    data object None : ClipFilter
+    data class Basic(val preset: BasicFilterPreset) : ClipFilter
+    data class CubeLut(val id: String, val name: String, val localPath: String) : ClipFilter
+
+    val displayName: String
+        get() = when (this) {
+            None -> "None"
+            is Basic -> preset.label
+            is CubeLut -> name
+        }
+
+    val isActive: Boolean
+        get() = when (this) {
+            None -> false
+            is Basic -> preset != BasicFilterPreset.NONE
+            is CubeLut -> localPath.isNotBlank()
+        }
+}
+
+data class ActiveFilterSpec(
+    val filter: ClipFilter = ClipFilter.None,
+    val intensity: Float = 1.0f
+)
+
 data class VideoClip(
     val id: String = UUID.randomUUID().toString(),
     val uri: Uri,
@@ -12,7 +48,9 @@ data class VideoClip(
     val trimEndMs: Long = sourceDurationMs,
     val speed: Float = 1.0f,
     val width: Int = 1080,
-    val height: Int = 1920
+    val height: Int = 1920,
+    val filter: ClipFilter = ClipFilter.None,
+    val filterIntensity: Float = 1.0f
 ) {
     val safeSpeed: Float
         get() = speed.coerceIn(0.25f, 4.0f)
@@ -22,6 +60,9 @@ data class VideoClip(
 
     val timelineDurationMs: Long
         get() = (trimmedSourceDurationMs / safeSpeed).toLong().coerceAtLeast(100L)
+
+    val activeFilterSpec: ActiveFilterSpec
+        get() = ActiveFilterSpec(filter, filterIntensity.coerceIn(0f, 1f))
 }
 
 enum class EditorToolPanel {

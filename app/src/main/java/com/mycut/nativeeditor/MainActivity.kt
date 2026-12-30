@@ -1,6 +1,8 @@
 package com.mycut.nativeeditor
 
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.view.ViewGroup
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -35,6 +37,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.ContentCut
 import androidx.compose.material.icons.rounded.Delete
@@ -97,6 +100,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
 
 private val MyCutBackground = Color(0xFF09090C)
@@ -136,10 +140,12 @@ class MainActivity : ComponentActivity() {
 fun MyCutEditorScreen() {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val lutRepo = remember(context) { LutStoreRepository(context.applicationContext) }
 
     var clips by remember { mutableStateOf<List<VideoClip>>(emptyList()) }
     var selectedClipId by remember { mutableStateOf<String?>(null) }
     var activeTool by remember { mutableStateOf(EditorToolPanel.NONE) }
+    var showFiltersSheet by remember { mutableStateOf(false) }
 
     var isPlaying by remember { mutableStateOf(false) }
     var globalPlayheadMs by remember { mutableLongStateOf(0L) }
@@ -150,14 +156,45 @@ fun MyCutEditorScreen() {
     var activeTransformer by remember { mutableStateOf<Transformer?>(null) }
     var savedFilePath by remember { mutableStateOf<String?>(null) }
 
+    // LUT Store & Offline Cache State
+    var storeCatalog by remember { mutableStateOf<List<StoreLutItem>>(emptyList()) }
+    var isLoadingCatalog by remember { mutableStateOf(false) }
+    var catalogError by remember { mutableStateOf<String?>(null) }
+    var downloadedLuts by remember { mutableStateOf(lutRepo.loadDownloadedLuts()) }
+    var downloadProgressMap by remember { mutableStateOf<Map<String, Float>>(emptyMap()) }
+
     val totalDurationMs = remember(clips) { TimelineMath.totalDurationMs(clips) }
     val selectedClip = remember(clips, selectedClipId) {
         clips.firstOrNull { it.id == selectedClipId } ?: clips.firstOrNull()
     }
 
+    val previewFilterRef = remember { AtomicReference(ActiveFilterSpec()) }
+    val mainHandler = remember { Handler(Looper.getMainLooper()) }
+    var redrawPending by remember { mutableStateOf(false) }
+
     val exoPlayer = remember(context) {
         ExoPlayer.Builder(context).build().apply {
             repeatMode = Player.REPEAT_MODE_ALL
+            setVideoEffects(listOf(FilterGlEffect { previewFilterRef.get() }))
+        }
+    }
+
+    val requestPausedFrameRedraw: () -> Unit = {
+        if (!exoPlayer.isPlaying &&
+            exoPlayer.playbackState == Player.STATE_READY &&
+            exoPlayer.mediaItemCount > 0 &&
+            !redrawPending
+        ) {
+            redrawPending = true
+            mainHandler.postDelayed({
+                redrawPending = false
+                if (!exoPlayer.isPlaying && exoPlayer.mediaItemCount > 0) {
+                    exoPlayer.seekTo(
+                        exoPlayer.currentMediaItemIndex,
+                        exoPlayer.currentPosition.coerceAtLeast(0L)
+                    )
+                }
+            }, 45L)
         }
     }
 
@@ -173,12 +210,15 @@ fun MyCutEditorScreen() {
                 val currentList = latestClipsState.value
                 val idx = exoPlayer.currentMediaItemIndex
                 if (idx in currentList.indices) {
-                    exoPlayer.playbackParameters = PlaybackParameters(currentList[idx].safeSpeed)
+                    val active = currentList[idx]
+                    exoPlayer.playbackParameters = PlaybackParameters(active.safeSpeed)
+                    previewFilterRef.set(active.activeFilterSpec)
                 }
             }
         }
         exoPlayer.addListener(listener)
         onDispose {
+            mainHandler.removeCallbacksAndMessages(null)
             exoPlayer.removeListener(listener)
             activeTransformer?.cancel()
             exoPlayer.release()
@@ -193,6 +233,7 @@ fun MyCutEditorScreen() {
         if (clips.isEmpty()) {
             exoPlayer.stop()
             exoPlayer.clearMediaItems()
+            previewFilterRef.set(ActiveFilterSpec())
             globalPlayheadMs = 0L
             isPlaying = false
             return@LaunchedEffect
@@ -219,19 +260,25 @@ fun MyCutEditorScreen() {
 
         val startIndex = lookup?.clipIndex ?: 0
         val startOffsetSourceMs = lookup?.offsetInTrimmedSourceMs ?: 0L
+        previewFilterRef.set(clips[startIndex].activeFilterSpec)
         exoPlayer.setMediaItems(mediaItems, startIndex, startOffsetSourceMs)
         exoPlayer.playbackParameters = PlaybackParameters(clips[startIndex].safeSpeed)
         exoPlayer.prepare()
         exoPlayer.playWhenReady = wasPlaying
     }
 
-    LaunchedEffect(clips.map { it.id to it.safeSpeed }) {
+    // Sync active clip speed & filter live to ExoPlayer GL pipeline
+    LaunchedEffect(clips.map { Triple(it.id, it.safeSpeed, it.activeFilterSpec) }) {
         val idx = exoPlayer.currentMediaItemIndex
         if (idx in clips.indices) {
-            exoPlayer.playbackParameters = PlaybackParameters(clips[idx].safeSpeed)
+            val playingClip = clips[idx]
+            exoPlayer.playbackParameters = PlaybackParameters(playingClip.safeSpeed)
+            previewFilterRef.set(playingClip.activeFilterSpec)
+            requestPausedFrameRedraw()
         }
     }
 
+    // Smooth playhead polling while playing
     LaunchedEffect(isPlaying, clips, isScrubbing) {
         if (isPlaying && clips.isNotEmpty() && !isScrubbing) {
             while (isActive && isPlaying) {
@@ -248,6 +295,7 @@ fun MyCutEditorScreen() {
         }
     }
 
+    // Poll Media3 Transformer export progress
     LaunchedEffect(isExporting, activeTransformer) {
         val transformer = activeTransformer
         if (isExporting && transformer != null) {
@@ -261,12 +309,32 @@ fun MyCutEditorScreen() {
         }
     }
 
+    val fetchStoreCatalog: () -> Unit = {
+        if (!isLoadingCatalog) {
+            scope.launch {
+                isLoadingCatalog = true
+                catalogError = null
+                lutRepo.fetchCatalog()
+                    .onSuccess { items -> storeCatalog = items }
+                    .onFailure { err -> catalogError = err.localizedMessage ?: "Network error" }
+                isLoadingCatalog = false
+            }
+        }
+    }
+
+    LaunchedEffect(showFiltersSheet) {
+        if (showFiltersSheet && storeCatalog.isEmpty()) {
+            fetchStoreCatalog()
+        }
+    }
+
     val seekGlobal: (Long) -> Unit = { targetMs ->
         val clamped = targetMs.coerceIn(0L, totalDurationMs)
         globalPlayheadMs = clamped
         val lookup = TimelineMath.findClipAtGlobalMs(clips, clamped)
         if (lookup != null) {
             exoPlayer.playbackParameters = PlaybackParameters(lookup.clip.safeSpeed)
+            previewFilterRef.set(lookup.clip.activeFilterSpec)
             exoPlayer.seekTo(lookup.clipIndex, lookup.offsetInTrimmedSourceMs)
         }
     }
@@ -395,6 +463,7 @@ fun MyCutEditorScreen() {
                 }
                 if (updated.isEmpty()) {
                     activeTool = EditorToolPanel.NONE
+                    showFiltersSheet = false
                 }
                 savedFilePath = null
             }
@@ -496,7 +565,7 @@ fun MyCutEditorScreen() {
             }
         }
 
-        // Video Preview Surface (No default ExoPlayer controller overlay)
+        // Video Preview Surface
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -535,7 +604,7 @@ fun MyCutEditorScreen() {
                     )
                     Spacer(modifier = Modifier.height(6.dp))
                     Text(
-                        text = "Select one or more videos to trim, split, adjust speed, and export as MP4.",
+                        text = "Select videos to trim, split, grade with 3D LUTs, and export as MP4.",
                         fontSize = 13.sp,
                         color = MyCutTextSecondary,
                         textAlign = TextAlign.Center
@@ -611,7 +680,7 @@ fun MyCutEditorScreen() {
             )
         }
 
-        // 1. Custom Play/Pause + Time Display + Playhead Slider
+        // Custom Play/Pause + Time Display + Playhead Slider
         CustomTransportBar(
             enabled = clips.isNotEmpty() && !isExporting,
             isPlaying = isPlaying,
@@ -626,7 +695,7 @@ fun MyCutEditorScreen() {
             onScrubEnd = { isScrubbing = false }
         )
 
-        // 2. Horizontal Scrollable Timeline Bar + "+ Add Clip" Button
+        // Horizontal Scrollable Timeline Bar + "+ Add Clip" Button
         TimelineBarSection(
             clips = clips,
             selectedClipId = selectedClip?.id,
@@ -667,10 +736,11 @@ fun MyCutEditorScreen() {
             }
         }
 
-        // 3. Bottom Toolbar (Trim, Split, Speed, Duplicate, Delete)
+        // Bottom Toolbar (Trim, Split, Speed, Filters, Duplicate, Delete)
         BottomEditToolbar(
             hasSelection = selectedClip != null && !isExporting,
             activeTool = activeTool,
+            hasFilterActive = selectedClip?.filter?.isActive == true,
             onToggleTrim = {
                 activeTool = if (activeTool == EditorToolPanel.TRIM) EditorToolPanel.NONE else EditorToolPanel.TRIM
             },
@@ -678,8 +748,84 @@ fun MyCutEditorScreen() {
             onToggleSpeed = {
                 activeTool = if (activeTool == EditorToolPanel.SPEED) EditorToolPanel.NONE else EditorToolPanel.SPEED
             },
+            onOpenFilters = {
+                activeTool = EditorToolPanel.NONE
+                showFiltersSheet = true
+            },
             onDuplicate = duplicateSelectedClip,
             onDelete = deleteSelectedClip
+        )
+    }
+
+    if (showFiltersSheet && selectedClip != null) {
+        FiltersBottomSheet(
+            clip = selectedClip,
+            storeCatalog = storeCatalog,
+            isLoadingCatalog = isLoadingCatalog,
+            catalogError = catalogError,
+            downloadedLuts = downloadedLuts,
+            downloadProgressMap = downloadProgressMap,
+            onDismiss = { showFiltersSheet = false },
+            onRetryCatalog = fetchStoreCatalog,
+            onSelectBasicPreset = { preset ->
+                updateSelectedClip {
+                    if (preset == BasicFilterPreset.NONE) {
+                        it.copy(filter = ClipFilter.None, filterIntensity = 1.0f)
+                    } else {
+                        it.copy(filter = ClipFilter.Basic(preset))
+                    }
+                }
+            },
+            onApplyCubeLut = { lut ->
+                updateSelectedClip {
+                    it.copy(
+                        filter = ClipFilter.CubeLut(lut.id, lut.name, lut.localPath),
+                        filterIntensity = lut.defaultIntensity
+                    )
+                }
+            },
+            onDownloadLut = { item ->
+                if (!downloadProgressMap.containsKey(item.id)) {
+                    scope.launch {
+                        downloadProgressMap = downloadProgressMap + (item.id to 0.02f)
+                        val result = lutRepo.downloadAndCacheLut(item) { prog ->
+                            downloadProgressMap = downloadProgressMap + (item.id to prog)
+                        }
+                        downloadProgressMap = downloadProgressMap - item.id
+                        result
+                            .onSuccess { cached ->
+                                downloadedLuts = lutRepo.loadDownloadedLuts()
+                                updateSelectedClip {
+                                    it.copy(
+                                        filter = ClipFilter.CubeLut(cached.id, cached.name, cached.localPath),
+                                        filterIntensity = cached.defaultIntensity
+                                    )
+                                }
+                                Toast.makeText(context, "Downloaded & applied ${cached.name}", Toast.LENGTH_SHORT).show()
+                            }
+                            .onFailure { err ->
+                                Toast.makeText(
+                                    context,
+                                    "Download failed: ${err.localizedMessage ?: "Invalid .cube LUT"}",
+                                    Toast.LENGTH_LONG
+                                ).show()
+                            }
+                    }
+                }
+            },
+            onDeleteDownloadedLut = { lutId ->
+                downloadedLuts = lutRepo.deleteDownloadedLut(lutId)
+                clips = clips.map { c ->
+                    if (c.filter is ClipFilter.CubeLut && c.filter.id == lutId) {
+                        c.copy(filter = ClipFilter.None, filterIntensity = 1.0f)
+                    } else {
+                        c
+                    }
+                }
+            },
+            onIntensityChanged = { newIntensity ->
+                updateSelectedClip { it.copy(filterIntensity = newIntensity.coerceIn(0f, 1f)) }
+            }
         )
     }
 }
@@ -833,7 +979,7 @@ private fun TimelineBarSection(
                         }
 
                         val cardWidthDp = ((clip.timelineDurationMs / 1000f) * 28f)
-                            .coerceIn(96f, 240f).dp
+                            .coerceIn(104f, 240f).dp
 
                         Surface(
                             color = if (isSelected) MyCutSurfaceElevated else MyCutBackground,
@@ -844,7 +990,7 @@ private fun TimelineBarSection(
                             ),
                             modifier = Modifier
                                 .width(cardWidthDp)
-                                .height(68.dp)
+                                .height(72.dp)
                                 .clip(RoundedCornerShape(10.dp))
                                 .clickable(enabled = enabled) {
                                     onSelectClip(clip, startGlobalMs)
@@ -882,12 +1028,28 @@ private fun TimelineBarSection(
                                 }
 
                                 Column {
-                                    Text(
-                                        text = formatTimeMs(clip.timelineDurationMs),
-                                        fontSize = 10.sp,
-                                        fontFamily = FontFamily.Monospace,
-                                        color = MyCutTextSecondary
-                                    )
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = formatTimeMs(clip.timelineDurationMs),
+                                            fontSize = 10.sp,
+                                            fontFamily = FontFamily.Monospace,
+                                            color = MyCutTextSecondary
+                                        )
+                                        if (clip.filter.isActive) {
+                                            Text(
+                                                text = clip.filter.displayName,
+                                                fontSize = 9.sp,
+                                                color = MyCutAccent,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.padding(start = 6.dp)
+                                            )
+                                        }
+                                    }
                                     Spacer(modifier = Modifier.height(4.dp))
                                     Box(
                                         modifier = Modifier
@@ -1011,9 +1173,11 @@ private fun SpeedPanel(
 private fun BottomEditToolbar(
     hasSelection: Boolean,
     activeTool: EditorToolPanel,
+    hasFilterActive: Boolean,
     onToggleTrim: () -> Unit,
     onSplit: () -> Unit,
     onToggleSpeed: () -> Unit,
+    onOpenFilters: () -> Unit,
     onDuplicate: () -> Unit,
     onDelete: () -> Unit
 ) {
@@ -1025,7 +1189,7 @@ private fun BottomEditToolbar(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 6.dp, vertical = 8.dp),
+                .padding(horizontal = 4.dp, vertical = 8.dp),
             horizontalArrangement = Arrangement.SpaceEvenly,
             verticalAlignment = Alignment.CenterVertically
         ) {
@@ -1051,8 +1215,15 @@ private fun BottomEditToolbar(
                 onClick = onToggleSpeed
             )
             ToolbarActionItem(
+                icon = Icons.Rounded.AutoAwesome,
+                label = "Filters",
+                selected = hasFilterActive,
+                enabled = hasSelection,
+                onClick = onOpenFilters
+            )
+            ToolbarActionItem(
                 icon = Icons.Rounded.ContentCopy,
-                label = "Duplicate",
+                label = "Copy",
                 selected = false,
                 enabled = hasSelection,
                 onClick = onDuplicate
@@ -1090,18 +1261,18 @@ private fun ToolbarActionItem(
         modifier = Modifier
             .clip(RoundedCornerShape(10.dp))
             .clickable(enabled = enabled, onClick = onClick)
-            .padding(horizontal = 12.dp, vertical = 6.dp)
+            .padding(horizontal = 8.dp, vertical = 6.dp)
     ) {
         Icon(
             imageVector = icon,
             contentDescription = label,
             tint = contentColor,
-            modifier = Modifier.size(22.dp)
+            modifier = Modifier.size(20.dp)
         )
         Spacer(modifier = Modifier.height(3.dp))
         Text(
             text = label,
-            fontSize = 11.sp,
+            fontSize = 10.sp,
             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
             color = contentColor
         )

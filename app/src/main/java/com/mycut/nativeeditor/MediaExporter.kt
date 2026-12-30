@@ -67,6 +67,11 @@ object MediaExporter {
                 videoEffects += speedPair.second
             }
 
+            if (clip.filter.isActive && clip.filterIntensity > 0.005f) {
+                val frozenFilter = clip.activeFilterSpec
+                videoEffects += FilterGlEffect(filterProvider = { frozenFilter })
+            }
+
             videoEffects += Presentation.createForWidthAndHeight(
                 targetWidth,
                 targetHeight,
