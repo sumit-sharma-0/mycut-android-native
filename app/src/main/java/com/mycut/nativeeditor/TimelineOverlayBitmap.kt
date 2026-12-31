@@ -1,6 +1,5 @@
 package com.mycut.nativeeditor
 
-import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
@@ -12,7 +11,7 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.effect.BitmapOverlay
 
 /**
- * Media3 [BitmapOverlay] rendering Text, Captions, and Image Overlays onto exported video frames.
+ * Media3 [BitmapOverlay] rendering Text, Captions, Image Overlays, and Stickers onto exported MP4 frames.
  */
 @OptIn(UnstableApi::class)
 class TimelineBitmapOverlay(
@@ -21,8 +20,10 @@ class TimelineBitmapOverlay(
     private val clipStartGlobalMs: Long,
     private val textClips: List<TextTrackClip>,
     private val captionClips: List<CaptionTrackClip>,
+    private val stickerClips: List<StickerTrackClip>,
     overlayClips: List<OverlayTrackClip>,
-    overlayBitmaps: Map<String, Bitmap>
+    overlayBitmaps: Map<String, Bitmap>,
+    stickerBitmaps: Map<String, Bitmap>
 ) : BitmapOverlay() {
 
     private val reusableBitmap: Bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
@@ -38,6 +39,9 @@ class TimelineBitmapOverlay(
 
     private val resolvedOverlays = overlayClips.mapNotNull { clip ->
         overlayBitmaps[clip.id]?.let { bmp -> clip to bmp }
+    }
+    private val resolvedStickers = stickerClips.map { clip ->
+        clip to stickerBitmaps[clip.id]
     }
 
     override fun getBitmap(presentationTimeUs: Long): Bitmap {
@@ -58,7 +62,26 @@ class TimelineBitmapOverlay(
             }
         }
 
-        // 2. Text track overlays
+        // 2. Stickers (SVG bitmap if rasterized, else emoji text fallback)
+        resolvedStickers.forEach { (st, bmp) ->
+            if (timeMs in st.startMs..st.endMs) {
+                val cx = width * st.xFraction.coerceIn(0.1f, 0.9f)
+                val cy = height * st.yFraction.coerceIn(0.1f, 0.9f)
+                if (bmp != null) {
+                    val targetW = width * st.scale.coerceIn(0.12f, 0.6f)
+                    val targetH = targetW * (bmp.height.toFloat() / bmp.width.coerceAtLeast(1))
+                    val dst = RectF(cx - targetW / 2f, cy - targetH / 2f, cx + targetW / 2f, cy + targetH / 2f)
+                    canvas.drawBitmap(bmp, null, dst, bitmapPaint)
+                } else {
+                    textPaint.color = Color.WHITE
+                    textPaint.textSize = 42f * scaleFactor
+                    textPaint.clearShadowLayer()
+                    canvas.drawText(st.emoji, cx, cy, textPaint)
+                }
+            }
+        }
+
+        // 3. Text track overlays
         textClips.forEach { item ->
             if (timeMs in item.startMs..item.endMs && item.text.isNotBlank()) {
                 textPaint.color = item.colorArgb
@@ -69,7 +92,7 @@ class TimelineBitmapOverlay(
             }
         }
 
-        // 3. Caption / Subtitles at bottom
+        // 4. Caption / Subtitles at bottom
         captionClips.firstOrNull { timeMs in it.startMs..it.endMs && it.text.isNotBlank() }?.let { cap ->
             textPaint.color = Color.WHITE
             textPaint.textSize = 16f * scaleFactor

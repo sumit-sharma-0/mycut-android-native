@@ -6,8 +6,14 @@ import android.graphics.BitmapFactory
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.provider.OpenableColumns
+import androidx.core.graphics.drawable.toBitmap
+import coil.ImageLoader
+import coil.decode.SvgDecoder
+import coil.request.ImageRequest
+import coil.request.SuccessResult
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import java.io.File
 
 data class VideoMetadata(
     val displayName: String,
@@ -111,6 +117,22 @@ suspend fun decodeOverlayBitmap(context: Context, uri: Uri, isVideo: Boolean): B
                 }
             }.getOrNull()
         }
+    }
+
+suspend fun decodeSvgToBitmap(context: Context, filePath: String): Bitmap? =
+    withContext(Dispatchers.IO) {
+        runCatching {
+            val loader = ImageLoader.Builder(context)
+                .components { add(SvgDecoder.Factory()) }
+                .build()
+            val req = ImageRequest.Builder(context)
+                .data(File(filePath))
+                .size(256)
+                .allowHardware(false)
+                .build()
+            val result = loader.execute(req)
+            if (result is SuccessResult) result.drawable.toBitmap(256, 256) else null
+        }.getOrNull()
     }
 
 fun readDisplayName(context: Context, uri: Uri, fallback: String): String {

@@ -78,5 +78,9 @@ dependencies {
     // Kotlin Coroutines
     implementation(libs.kotlinx.coroutines.android)
 
+    // Coil (SVG store thumbnails & stickers)
+    implementation(libs.coil.compose)
+    implementation(libs.coil.svg)
+
     debugImplementation(libs.androidx.compose.ui.tooling)
 }

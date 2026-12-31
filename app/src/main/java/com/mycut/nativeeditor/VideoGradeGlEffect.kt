@@ -15,10 +15,13 @@ import java.io.File
 import java.nio.ByteBuffer
 
 /**
- * Unified Media3 GPU [GlEffect] powering live ExoPlayer preview and Transformer MP4 export:
- * - Crop (zoom + pan)
- * - 7 Customize Adjustments (Brightness, Contrast, Saturation, Brilliance, Sharpen, Clarity, Hue)
- * - Built-in Basic presets OR 3D `.cube` LUTs with 0%..100% intensity blending
+ * Unified Media3 GPU [GlEffect] powering BOTH live ExoPlayer preview and Transformer MP4 export:
+ * - Crop Zoom/Pan & Horizontal Flip
+ * - 14 Adjust & Colour sliders (Brightness, Contrast, Saturation, Brilliance, Sharpen, Clarity, Hue,
+ *   Exposure, Highlights, Shadows, Temperature, Tint, Vignette, Fade)
+ * - Basic presets & 3D `.cube` LUTs with 0%..100% intensity blending
+ * - Animated Store Effects (Film Grain, Dream Glow, Camera Shake, Glitch RGB, Light Leak, Vignette Pulse)
+ * - Transitions (Fade In, Flash, Zoom Pop)
  */
 @OptIn(UnstableApi::class)
 class VideoGradeGlEffect(
@@ -63,7 +66,7 @@ class VideoGradeGlEffect(
             try {
                 val spec = gradeProvider()
                 val filter = spec.filter
-                val intensity = spec.filterIntensity.coerceIn(0f, 1f)
+                val filterIntensity = spec.filterIntensity.coerceIn(0f, 1f)
                 val adj = spec.adjustments
                 val crop = spec.crop
 
@@ -89,22 +92,29 @@ class VideoGradeGlEffect(
                     }
                 }
 
+                val timeSec = presentationTimeUs / 1_000_000f
+                val transDurSec = (spec.transitionDurationMs.coerceAtLeast(100L)) / 1000f
+                val transProg = if (spec.transitionStyle != TransitionStyle.NONE) {
+                    (timeSec / transDurSec).coerceIn(0f, 1f)
+                } else {
+                    1f
+                }
+
                 glProgram.use()
                 glProgram.setSamplerTexIdUniform("uTexSampler", inputTexId, 0)
                 glProgram.setSamplerTexIdUniform("uCubeLut", cubeTexId, 1)
-                glProgram.setFloatsUniform(
-                    "uTexelSize",
-                    floatArrayOf(1f / frameWidth, 1f / frameHeight)
-                )
+                glProgram.setFloatsUniform("uTexelSize", floatArrayOf(1f / frameWidth, 1f / frameHeight))
+                glProgram.setFloatUniform("uTimeSec", timeSec)
 
-                // Crop transform
+                // Crop & Flip
                 glProgram.setFloatUniform("uCropZoom", crop.zoom.coerceIn(1f, 3f))
                 glProgram.setFloatsUniform(
                     "uCropPan",
                     floatArrayOf(crop.panX.coerceIn(-0.5f, 0.5f), crop.panY.coerceIn(-0.5f, 0.5f))
                 )
+                glProgram.setIntUniform("uFlipH", if (spec.flipHorizontal) 1 else 0)
 
-                // 7 Adjust sliders (normalized from -100..100)
+                // Adjust & Colour sliders
                 glProgram.setFloatUniform("uBrightness", (adj.brightness / 100f).coerceIn(-1f, 1f))
                 glProgram.setFloatUniform("uContrast", (adj.contrast / 100f).coerceIn(-1f, 1f))
                 glProgram.setFloatUniform("uSaturation", (adj.saturation / 100f).coerceIn(-1f, 1f))
@@ -112,12 +122,27 @@ class VideoGradeGlEffect(
                 glProgram.setFloatUniform("uSharpen", (adj.sharpen / 100f).coerceIn(-1f, 1f))
                 glProgram.setFloatUniform("uClarity", (adj.clarity / 100f).coerceIn(-1f, 1f))
                 glProgram.setFloatUniform("uHue", (adj.hue / 100f).coerceIn(-1f, 1f))
+                glProgram.setFloatUniform("uExposure", (adj.exposure / 100f).coerceIn(-1f, 1f))
+                glProgram.setFloatUniform("uHighlights", (adj.highlights / 100f).coerceIn(-1f, 1f))
+                glProgram.setFloatUniform("uShadows", (adj.shadows / 100f).coerceIn(-1f, 1f))
+                glProgram.setFloatUniform("uTemperature", (adj.temperature / 100f).coerceIn(-1f, 1f))
+                glProgram.setFloatUniform("uTint", (adj.tint / 100f).coerceIn(-1f, 1f))
+                glProgram.setFloatUniform("uVignette", (adj.vignette / 100f).coerceIn(-1f, 1f))
+                glProgram.setFloatUniform("uFade", (adj.fade / 100f).coerceIn(-1f, 1f))
 
                 // Filter & 3D LUT
                 glProgram.setIntUniform("uBasicMode", basicMode)
                 glProgram.setIntUniform("uHasLut", if (lutPath != null && loadedLutSize >= 2) 1 else 0)
                 glProgram.setFloatUniform("uLutSize", loadedLutSize.toFloat().coerceAtLeast(2f))
-                glProgram.setFloatUniform("uFilterIntensity", intensity)
+                glProgram.setFloatUniform("uFilterIntensity", filterIntensity)
+
+                // Store / Basic Effects
+                glProgram.setIntUniform("uFxMode", spec.effect.kind.shaderMode)
+                glProgram.setFloatUniform("uFxIntensity", spec.effect.intensity.coerceIn(0f, 1f))
+
+                // Transition
+                glProgram.setIntUniform("uTransMode", spec.transitionStyle.shaderMode)
+                glProgram.setFloatUniform("uTransProg", transProg)
 
                 GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
                 glProgram.bindAttributesAndUniforms()
@@ -198,9 +223,11 @@ class VideoGradeGlEffect(
             uniform sampler2D uTexSampler;
             uniform sampler2D uCubeLut;
             uniform vec2 uTexelSize;
+            uniform float uTimeSec;
 
             uniform float uCropZoom;
             uniform vec2 uCropPan;
+            uniform int uFlipH;
 
             uniform float uBrightness;
             uniform float uContrast;
@@ -209,13 +236,30 @@ class VideoGradeGlEffect(
             uniform float uSharpen;
             uniform float uClarity;
             uniform float uHue;
+            uniform float uExposure;
+            uniform float uHighlights;
+            uniform float uShadows;
+            uniform float uTemperature;
+            uniform float uTint;
+            uniform float uVignette;
+            uniform float uFade;
 
             uniform int uBasicMode;
             uniform int uHasLut;
             uniform float uLutSize;
             uniform float uFilterIntensity;
 
+            uniform int uFxMode;
+            uniform float uFxIntensity;
+
+            uniform int uTransMode;
+            uniform float uTransProg;
+
             varying vec2 vTexSamplingCoord;
+
+            float hash(vec2 p) {
+                return fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453);
+            }
 
             vec3 adjustSaturation(vec3 c, float sat) {
                 float lum = dot(c, vec3(0.2126, 0.7152, 0.0722));
@@ -284,13 +328,35 @@ class VideoGradeGlEffect(
             }
 
             void main() {
-                vec2 uv = (vTexSamplingCoord - 0.5) / max(uCropZoom, 1.0) + 0.5 + uCropPan;
-                uv = clamp(uv, vec2(0.0), vec2(1.0));
+                vec2 uv = vTexSamplingCoord;
+                if (uFlipH == 1) {
+                    uv.x = 1.0 - uv.x;
+                }
 
+                float effZoom = uCropZoom;
+                if (uTransMode == 3 && uTransProg < 1.0) {
+                    effZoom *= mix(1.22, 1.0, uTransProg);
+                }
+
+                uv = (uv - 0.5) / max(effZoom, 1.0) + 0.5 + uCropPan;
+
+                if (uFxMode == 3 && uFxIntensity > 0.01) {
+                    float amt = uFxIntensity * 0.016;
+                    uv.x += sin(uTimeSec * 41.0) * amt;
+                    uv.y += cos(uTimeSec * 33.0) * amt;
+                }
+
+                uv = clamp(uv, vec2(0.0), vec2(1.0));
                 vec4 src = texture2D(uTexSampler, uv);
                 vec3 rgb = src.rgb;
 
-                // Sharpen & Clarity (local neighborhood detail)
+                if (uFxMode == 1 && uFxIntensity > 0.01) {
+                    float shift = uFxIntensity * 0.02 * (0.5 + 0.5 * sin(uTimeSec * 24.0 + uv.y * 22.0));
+                    float r = texture2D(uTexSampler, clamp(uv + vec2(shift, 0.0), 0.0, 1.0)).r;
+                    float b = texture2D(uTexSampler, clamp(uv - vec2(shift, 0.0), 0.0, 1.0)).b;
+                    rgb = vec3(r, rgb.g, b);
+                }
+
                 if (abs(uSharpen) > 0.005 || abs(uClarity) > 0.005) {
                     vec2 step = uTexelSize * (abs(uClarity) > 0.005 ? 2.2 : 1.0);
                     vec3 blur = (
@@ -301,42 +367,50 @@ class VideoGradeGlEffect(
                     ) * 0.25;
                     vec3 detail = rgb - blur;
                     rgb = clamp(rgb + detail * (uSharpen * 1.15), 0.0, 1.0);
-
-                    // Clarity targets midtone micro-contrast
                     float lum = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
                     float midMask = 1.0 - abs(lum * 2.0 - 1.0);
                     rgb = clamp(rgb + detail * (uClarity * 0.9 * midMask), 0.0, 1.0);
                 }
 
-                // Brilliance (lifts dark shadows slightly and protects highlights)
-                if (abs(uBrilliance) > 0.005) {
+                if (abs(uExposure) > 0.005) {
+                    rgb = clamp(rgb * pow(2.0, uExposure * 1.15), 0.0, 1.0);
+                }
+
+                if (abs(uBrilliance) > 0.005 || abs(uHighlights) > 0.005 || abs(uShadows) > 0.005) {
                     float lum = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
                     float weight = (1.0 - lum) * 0.55 + 0.15;
                     rgb = clamp(rgb + uBrilliance * weight * 0.35, 0.0, 1.0);
+                    rgb = clamp(rgb + uShadows * (1.0 - smoothstep(0.0, 0.55, lum)) * 0.3, 0.0, 1.0);
+                    rgb = clamp(rgb + uHighlights * smoothstep(0.45, 1.0, lum) * 0.3, 0.0, 1.0);
                 }
 
-                // Brightness
                 if (abs(uBrightness) > 0.005) {
                     rgb = clamp(rgb + uBrightness * 0.35, 0.0, 1.0);
                 }
-
-                // Contrast
                 if (abs(uContrast) > 0.005) {
-                    float factor = 1.0 + uContrast * 0.75;
-                    rgb = adjustContrast(rgb, factor);
+                    rgb = adjustContrast(rgb, 1.0 + uContrast * 0.75);
                 }
-
-                // Saturation
                 if (abs(uSaturation) > 0.005) {
                     rgb = adjustSaturation(rgb, 1.0 + uSaturation);
                 }
-
-                // Hue rotation
+                if (abs(uTemperature) > 0.005 || abs(uTint) > 0.005) {
+                    rgb.r = clamp(rgb.r + uTemperature * 0.14 + uTint * 0.06, 0.0, 1.0);
+                    rgb.g = clamp(rgb.g - uTint * 0.08, 0.0, 1.0);
+                    rgb.b = clamp(rgb.b - uTemperature * 0.14 + uTint * 0.06, 0.0, 1.0);
+                }
                 if (abs(uHue) > 0.005) {
                     rgb = rotateHue(rgb, uHue * 3.14159265);
                 }
 
-                // Basic filter or 3D .cube LUT with intensity blend
+                if (uFade > 0.005) {
+                    rgb = clamp(mix(rgb, vec3(0.18) + rgb * 0.78, uFade * 0.75), 0.0, 1.0);
+                }
+                if (uVignette > 0.005) {
+                    float d = distance(uv, vec2(0.5, 0.5));
+                    float vig = smoothstep(0.9, 0.28, d);
+                    rgb = clamp(rgb * mix(1.0 - uVignette * 0.75, 1.0, vig), 0.0, 1.0);
+                }
+
                 vec3 filtered = rgb;
                 if (uHasLut == 1) {
                     filtered = sampleCubeLut(rgb);
@@ -344,6 +418,41 @@ class VideoGradeGlEffect(
                     filtered = applyBasicPreset(rgb, uBasicMode, uv);
                 }
                 rgb = mix(rgb, filtered, clamp(uFilterIntensity, 0.0, 1.0));
+
+                if (uFxMode == 5 && uFxIntensity > 0.01) {
+                    vec2 gstep = uTexelSize * 4.0;
+                    vec3 bloom = (
+                        texture2D(uTexSampler, clamp(uv + vec2(gstep.x, gstep.y), 0.0, 1.0)).rgb +
+                        texture2D(uTexSampler, clamp(uv - vec2(gstep.x, gstep.y), 0.0, 1.0)).rgb +
+                        texture2D(uTexSampler, clamp(uv + vec2(-gstep.x, gstep.y), 0.0, 1.0)).rgb +
+                        texture2D(uTexSampler, clamp(uv + vec2(gstep.x, -gstep.y), 0.0, 1.0)).rgb
+                    ) * 0.25;
+                    float lum = dot(bloom, vec3(0.2126, 0.7152, 0.0722));
+                    rgb = clamp(rgb + bloom * smoothstep(0.35, 1.0, lum) * uFxIntensity * 0.75, 0.0, 1.0);
+                }
+
+                if (uFxMode == 2 && uFxIntensity > 0.01) {
+                    float sweep = smoothstep(0.9, 0.0, distance(uv, vec2(0.15 + 0.12 * sin(uTimeSec * 1.4), 0.2)));
+                    rgb = clamp(rgb + vec3(1.0, 0.45, 0.12) * sweep * uFxIntensity * 0.65, 0.0, 1.0);
+                }
+
+                if (uFxMode == 4 && uFxIntensity > 0.01) {
+                    float pulse = 0.5 + 0.5 * sin(uTimeSec * 4.5);
+                    float d = distance(uv, vec2(0.5, 0.5));
+                    float vig = smoothstep(0.85, 0.25, d);
+                    rgb = clamp(rgb * mix(1.0 - uFxIntensity * (0.35 + 0.45 * pulse), 1.0, vig), 0.0, 1.0);
+                }
+
+                if (uFxMode == 6 && uFxIntensity > 0.01) {
+                    float n = (hash(uv * 512.0 + fract(uTimeSec * 17.0)) - 0.5) * uFxIntensity * 0.22;
+                    rgb = clamp(rgb + n, 0.0, 1.0);
+                }
+
+                if (uTransMode == 1 && uTransProg < 1.0) {
+                    rgb *= uTransProg;
+                } else if (uTransMode == 2 && uTransProg < 1.0) {
+                    rgb = mix(vec3(1.0), rgb, uTransProg);
+                }
 
                 gl_FragColor = vec4(rgb, src.a);
             }

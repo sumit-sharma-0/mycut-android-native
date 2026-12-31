@@ -13,6 +13,7 @@ import androidx.media3.common.audio.SpeedProvider
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.effect.OverlayEffect
 import androidx.media3.effect.Presentation
+import androidx.media3.effect.ScaleAndRotateTransformation
 import androidx.media3.transformer.Composition
 import androidx.media3.transformer.EditedMediaItem
 import androidx.media3.transformer.EditedMediaItemSequence
@@ -33,9 +34,11 @@ object MediaExporter {
         aspectRatio: AspectRatioPreset,
         audioClips: List<AudioTrackClip>,
         textClips: List<TextTrackClip>,
+        stickerClips: List<StickerTrackClip>,
         captionClips: List<CaptionTrackClip>,
         overlayClips: List<OverlayTrackClip>,
         overlayBitmaps: Map<String, Bitmap>,
+        stickerBitmaps: Map<String, Bitmap>,
         onCompleted: (File) -> Unit,
         onError: (String) -> Unit
     ): Transformer {
@@ -46,7 +49,11 @@ object MediaExporter {
         val outputFile = File(exportDir, "MyCutNative_${System.currentTimeMillis()}.mp4")
 
         val (targetWidth, targetHeight) = computeTargetResolution(clips.first(), aspectRatio)
-        val hasAnyOverlays = textClips.isNotEmpty() || captionClips.isNotEmpty() || overlayClips.isNotEmpty()
+        val hasAnyOverlays = textClips.isNotEmpty() ||
+            captionClips.isNotEmpty() ||
+            overlayClips.isNotEmpty() ||
+            stickerClips.isNotEmpty()
+
         val layoutMode = if (aspectRatio == AspectRatioPreset.ORIGINAL) {
             Presentation.LAYOUT_SCALE_TO_FIT
         } else {
@@ -85,8 +92,21 @@ object MediaExporter {
                 videoEffects += speedPair.second
             }
 
+            val rot = ((clip.rotationDegrees % 360) + 360) % 360
+            if (rot != 0) {
+                videoEffects += ScaleAndRotateTransformation.Builder()
+                    .setRotationDegrees(rot.toFloat())
+                    .build()
+            }
+
             val grade = clip.activeGradeSpec
-            if (grade.filter.isActive || !grade.adjustments.isDefault || !grade.crop.isDefault) {
+            if (grade.filter.isActive ||
+                grade.effect.isActive ||
+                !grade.adjustments.isDefault ||
+                !grade.crop.isDefault ||
+                grade.flipHorizontal ||
+                grade.transitionStyle != TransitionStyle.NONE
+            ) {
                 videoEffects += VideoGradeGlEffect(gradeProvider = { grade })
             }
 
@@ -105,14 +125,17 @@ object MediaExporter {
                             clipStartGlobalMs = clipStartGlobalMs,
                             textClips = textClips,
                             captionClips = captionClips,
+                            stickerClips = stickerClips,
                             overlayClips = overlayClips,
-                            overlayBitmaps = overlayBitmaps
+                            overlayBitmaps = overlayBitmaps,
+                            stickerBitmaps = stickerBitmaps
                         )
                     )
                 )
             }
 
             EditedMediaItem.Builder(mediaItem)
+                .setRemoveAudio(clip.muted)
                 .setEffects(Effects(audioProcessors, videoEffects))
                 .build()
         }
